@@ -96,3 +96,30 @@ func TestPyFloat64InConvertedChunk(t *testing.T) {
 		t.Fatalf("json.Marshal = %s, want %s", got, want)
 	}
 }
+
+// The expected values are what numpy.sum returns for the same float64 inputs.
+func TestPairwiseSumMatchesNumpySum(t *testing.T) {
+	seq := func(n int, f func(i int) float64) []float64 {
+		xs := make([]float64, n)
+		for i := range xs {
+			xs[i] = f(i)
+		}
+		return xs
+	}
+	tenths := func(i int) float64 { return 0.1 * float64(i+1) }
+	harmonic := func(i int) float64 { return 1.0 / float64(i+1) }
+	cases := []struct {
+		name string
+		xs   []float64
+		want float64
+	}{
+		{"tenths/10", seq(10, tenths), 5.5},
+		{"harmonic/20", seq(20, harmonic), 3.597739657143682},
+		{"harmonic/200", seq(200, harmonic), 5.878030948121444},
+	}
+	for _, c := range cases {
+		if got := PairwiseSum(c.xs); got != c.want {
+			t.Errorf("%s: PairwiseSum = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

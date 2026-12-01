@@ -106,57 +106,45 @@ func ConvertFloatsToPyFormat(v interface{}) interface{} {
 	}
 }
 
-// PairwiseSum returns the sum of xs computed via pairwise (cascade) summation,
-// matching the error behavior of numpy.sum(): O(log n * eps) instead of
-// the O(n * eps) of a naive left-to-right loop.
+// PairwiseSum returns the sum of xs using numpy's float64 pairwise summation
+// (pairwise_sum in numpy/_core/src/umath/loops_utils.h.src), so results match
+// numpy.sum() bit for bit: a plain loop below 8 elements, eight interleaved
+// accumulators up to 128 elements, and a recursive split (rounded down to a
+// multiple of 8) above that.
 //
-// This implementation matches numpy's exact pairwise summation algorithm:
-//   - For n < 16: uses naive left-to-right sum (matching numpy's small-array optimization)
-//   - For n >= 16: processes pairs left-to-right, carrying any odd element to the end
-//     of the next level. This matches numpy's pairwise reduction in
-//     numpy/core/src/umath/reduction.c.
-//
-// xs is modified in place. Pass a copy if the caller still needs the input.
-//
-// Empty input returns 0; single-element input returns xs[0].
+// Empty input returns 0.
 func PairwiseSum(xs []float64) float64 {
 	n := len(xs)
-	if n == 0 {
-		return 0
-	}
-
-	// For small arrays (n < 16), numpy uses naive left-to-right sum.
-	// This is critical for matching Python's exact float64 results.
-	// Empirically verified: numpy's np.sum() uses naive sum for n < 16.
-	if n < 16 {
+	if n < 8 {
 		sum := 0.0
 		for _, x := range xs {
 			sum += x
 		}
 		return sum
 	}
-
-	// Pairwise summation matching numpy's algorithm:
-	// Process pairs left-to-right, carry odd element to the end.
-	for n > 1 {
-		m := n / 2
-		for i := 0; i < m; i++ {
-			xs[i] = xs[2*i] + xs[2*i+1]
+	if n <= 128 {
+		var r [8]float64
+		copy(r[:], xs[:8])
+		i := 8
+		for ; i < n-n%8; i += 8 {
+			for j := range r {
+				r[j] += xs[i+j]
+			}
 		}
-		// If odd length, carry the last element to position m
-		if n%2 != 0 {
-			xs[m] = xs[n-1]
-			n = m + 1
-		} else {
-			n = m
+		sum := ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+		for ; i < n; i++ {
+			sum += xs[i]
 		}
+		return sum
 	}
-	return xs[0]
+	n2 := n / 2
+	n2 -= n2 % 8
+	return PairwiseSum(xs[:n2]) + PairwiseSum(xs[n2:])
 }
 
 // GetInt returns the int behind a value and whether it was a number at all.
 // Callers read values that come from config files, JSON decoding, or a document
-// engine row — the last two hand numbers back as int, int32, int64, float32 or
+// engine row â€” the last two hand numbers back as int, int32, int64, float32 or
 // float64 depending on the encoder and the driver, so all of them are accepted.
 func GetInt(value interface{}) (int, bool) {
 	switch v := value.(type) {
