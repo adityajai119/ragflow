@@ -182,11 +182,24 @@ func getParallelOptions(opts []ParallelOption) *parallelOptions {
 // cleanupItemCheckpoint drops the per-item bridge checkpoint after a
 // successful item invocation so completed items never leave stale
 // sub-checkpoints behind for a later resume.
-func (o *parallelOptions) cleanupItemCheckpoint(itemErr error, bridgeState *parallelBridgeState, cpID string) {
-	if itemErr != nil || !o.enableSubCheckpoint || cpID == "" || bridgeState == nil {
+//
+// The key the sub-invocation really used is not always the builder ID:
+// a compose.WithCheckPointID supplied through WithParallelRunOptions
+// overrides it, which is the documented precedence. The tracker records
+// the effective key the inner sub-workflow asked the bridge store for,
+// so cleanup deletes that key too instead of leaving the completed
+// item's checkpoint behind under the override.
+func (o *parallelOptions) cleanupItemCheckpoint(itemErr error, bridgeState *parallelBridgeState, cpID string, tracker *parallelCheckpointKeyTracker) {
+	if itemErr != nil || !o.enableSubCheckpoint || bridgeState == nil {
 		return
 	}
-	bridgeState.delete(cpID)
+	keys := tracker.tracked()
+	if cpID != "" {
+		keys = append(keys, cpID)
+	}
+	for _, key := range keys {
+		bridgeState.delete(key)
+	}
 }
 
 // ParallelInterruptState is the parallel-local checkpoint payload.
@@ -671,8 +684,12 @@ func runParallelFanout[I, O any](
 		// Per-item address segment.
 		subCtx := compose.AppendAddressSegment(ctx, ParallelAddressSegment, strconv.Itoa(idx))
 
-		// Bridge store wiring for this item.
+		// Bridge store wiring for this item, plus the tracker that
+		// records the checkpoint key the sub-invocation ends up
+		// using (a run option may override the builder ID).
+		tracker := &parallelCheckpointKeyTracker{}
 		subCtx = withParallelBridgeState(subCtx, bridgeState)
+		subCtx = withParallelCheckpointKeyTracker(subCtx, tracker)
 		if options.contextBuilder != nil {
 			var err error
 			subCtx, err = options.contextBuilder(subCtx, items[idx], idx)
@@ -698,7 +715,7 @@ func runParallelFanout[I, O any](
 			}()
 			out, err = sub.Invoke(subCtx, items[idx], invokeOpts...)
 		}()
-		options.cleanupItemCheckpoint(err, bridgeState, cpID)
+		options.cleanupItemCheckpoint(err, bridgeState, cpID, tracker)
 		resultCh <- parallelTaskResult{index: idx, output: out, err: err}
 	}
 
@@ -816,6 +833,7 @@ func newParallelBridgeStore() *parallelBridgeStore {
 }
 
 func (s *parallelBridgeStore) Get(ctx context.Context, checkPointID string) ([]byte, bool, error) {
+	trackParallelCheckpointKey(ctx, checkPointID)
 	state, ok := ctx.Value(parallelBridgeStoreKey{}).(*parallelBridgeState)
 	if !ok || state == nil {
 		return nil, false, nil
@@ -825,6 +843,7 @@ func (s *parallelBridgeStore) Get(ctx context.Context, checkPointID string) ([]b
 }
 
 func (s *parallelBridgeStore) Set(ctx context.Context, checkPointID string, checkPoint []byte) error {
+	trackParallelCheckpointKey(ctx, checkPointID)
 	state, ok := ctx.Value(parallelBridgeStoreKey{}).(*parallelBridgeState)
 	if !ok || state == nil {
 		return nil
@@ -836,4 +855,58 @@ func (s *parallelBridgeStore) Set(ctx context.Context, checkPointID string, chec
 // withParallelBridgeState wires the per-run bridge state into ctx.
 func withParallelBridgeState(ctx context.Context, state *parallelBridgeState) context.Context {
 	return context.WithValue(ctx, parallelBridgeStoreKey{}, state)
+}
+
+// parallelCheckpointKeyTrackerKey is the context key carrying the
+// per-item tracker of the checkpoint keys an item really used.
+type parallelCheckpointKeyTrackerKey struct{}
+
+// parallelCheckpointKeyTracker records the checkpoint IDs the inner
+// sub-workflow asks the bridge store for during one per-item
+// invocation. The bridge store sees the effective ID, which a
+// compose.WithCheckPointID from WithParallelRunOptions can override, so
+// the store is the only place that ID is observable.
+type parallelCheckpointKeyTracker struct {
+	mu   sync.Mutex
+	keys []string
+}
+
+// track records id once, keeping first-seen order.
+func (t *parallelCheckpointKeyTracker) track(id string) {
+	if t == nil || id == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, existing := range t.keys {
+		if existing == id {
+			return
+		}
+	}
+	t.keys = append(t.keys, id)
+}
+
+// tracked returns the recorded IDs, or nil when none were seen.
+func (t *parallelCheckpointKeyTracker) tracked() []string {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]string(nil), t.keys...)
+}
+
+// withParallelCheckpointKeyTracker wires the per-item tracker into ctx.
+func withParallelCheckpointKeyTracker(ctx context.Context, tracker *parallelCheckpointKeyTracker) context.Context {
+	return context.WithValue(ctx, parallelCheckpointKeyTrackerKey{}, tracker)
+}
+
+// trackParallelCheckpointKey records id on the per-item tracker in ctx
+// when one is present.
+func trackParallelCheckpointKey(ctx context.Context, id string) {
+	tracker, ok := ctx.Value(parallelCheckpointKeyTrackerKey{}).(*parallelCheckpointKeyTracker)
+	if !ok || tracker == nil {
+		return
+	}
+	tracker.track(id)
 }

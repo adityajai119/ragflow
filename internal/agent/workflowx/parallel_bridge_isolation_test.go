@@ -407,6 +407,60 @@ func resumeAndRequire(t *testing.T, ctx context.Context, compiled compose.Runnab
 	requireInts(t, "resumed output "+cpID, out, want)
 }
 
+// TestParallel_RunOptionCheckpointIDOverrideCleanup covers the documented
+// precedence of caller run options: a compose.WithCheckPointID given through
+// WithParallelRunOptions overrides the builder ID, so the completed item's
+// checkpoint lives under that override and must be removed once the item
+// succeeds.
+func TestParallel_RunOptionCheckpointIDOverrideCleanup(t *testing.T) {
+	ctx := t.Context()
+	store := newInMemoryStore()
+
+	var step1Calls, interrupts atomic.Int32
+	step2 := func(ctx context.Context, in int) (int, error) {
+		return resumeOrInterrupt(ctx, in,
+			func(in int) bool { return in == 100 },
+			func(int) string { return "override-item-0" },
+			func(int) { interrupts.Add(1) },
+		)
+	}
+	sub := newMultiplySubWorkflow(func(int) { step1Calls.Add(1) }, step2)
+
+	// A single item keeps the run-option key unambiguous: a constant override
+	// maps every item onto one key, so per-item isolation is out of scope here.
+	const overrideID = "caller-run-option-cp"
+	rec := newBridgeRecorder()
+	compiled := compileParallelOuter(t, ctx, sub, store,
+		rec.builder(phaseKey{}),
+		WithParallelRunOptions(compose.WithCheckPointID(overrideID)),
+	)
+
+	const outerCPID = "override-cleanup-cp"
+	_, err1 := compiled.Invoke(context.WithValue(ctx, phaseKey{}, "run1"), []int{1}, compose.WithCheckPointID(outerCPID))
+	requireInterrupt(t, "run 1", err1)
+	requireCheckpointPresent(t, rec, "run1", overrideID)
+	requireCheckpointAbsent(t, rec, "run1", "workflowx-parallel:par:0",
+		"run 1 bridge stored the builder id, but the run option WithCheckPointID must take precedence")
+
+	resume1 := compose.Resume(context.WithValue(ctx, phaseKey{}, "resume1"), firstRootInterruptID(t, err1))
+	out, err := compiled.Invoke(resume1, nil, compose.WithCheckPointID(outerCPID))
+	if err != nil {
+		t.Fatalf("resume 1: %v", err)
+	}
+	requireInts(t, "resumed output", out, []int{101})
+	requireCheckpointAbsent(t, rec, "resume1", overrideID,
+		"resume 1 bridge retained the completed item's checkpoint under the run-option id "+overrideID)
+	if got := rec.snapshot(t, "resume1"); len(got) != 0 {
+		t.Errorf("resume 1 bridge still holds %d sub-checkpoints, want 0", len(got))
+	}
+	if got := step1Calls.Load(); got != 1 {
+		t.Errorf("step1 calls = %d, want 1 (step1 must not run again on resume)", got)
+	}
+	if got := interrupts.Load(); got != 1 {
+		t.Errorf("interrupt count = %d, want 1", got)
+	}
+}
+
 func TestParallel_ConcurrentFreshRunsIsolateSubCheckpoints(t *testing.T) {
 	ctx := t.Context()
 	store := newInMemoryStore()
